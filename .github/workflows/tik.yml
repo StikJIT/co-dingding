@@ -152,7 +152,7 @@ jobs:
           def extract_project(archive,destination):
               with zipfile.ZipFile(archive) as z:
                   files = z.infolist()
-                  if sum(f.file_size for f in files)>30_000_000 or len(files)>500:
+                  if sum(f.file_size for f in files)>650_000_000 or len(files)>500:
                       raise ValueError('Bot ZIP is too large')
                   for item in files:
                       p = PurePosixPath(item.filename)
@@ -179,6 +179,20 @@ jobs:
                           shutil.copy2(workflow,target)
 
 
+          def keep_state(archive):
+              # A full backup ZIP also carries the queue, set it aside for the seed step
+              saved = Path(os.environ['RUNNER_TEMP'])/'zip-state'
+              with zipfile.ZipFile(archive) as z:
+                  names = z.namelist()
+                  if 'state/state.db' not in names:
+                      return
+                  saved.mkdir(parents=True,exist_ok=True,mode=0o700)
+                  for name in ('state.db','telegram-api.enc'):
+                      if 'state/'+name in names:
+                          with z.open('state/'+name) as inp,(saved/name).open('wb') as out:
+                              shutil.copyfileobj(inp,out)
+
+
           def main():
               root = Path.cwd()
               app = root/'app'
@@ -203,10 +217,11 @@ jobs:
                           count = 0
                           while chunk := response.read(1024*1024):
                               count += len(chunk)
-                              if count > 30_000_000:
+                              if count > 400_000_000:
                                   raise ValueError('Bot ZIP is too large')
                               out.write(chunk)
                       extract_project(archive,app)
+                      keep_state(archive)
               if (app/'compression.py').exists() or (app/'compression.py').is_symlink():
                   raise SystemExit('Replace the hosted bot ZIP with the updated version containing video_compression.py')
               if any(not (app/name).is_file() or (app/name).is_symlink() for name in required):
@@ -375,6 +390,21 @@ jobs:
           key: tiktok-state-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             tiktok-state-${{ runner.os }}-${{ github.ref_name }}-
+
+      - name: Use the database from the ZIP if there is no saved state
+        id: seed_state_from_zip
+        # Never replaces cached state, and the next step still prefers a newer R2 backup
+        run: |
+          set -euo pipefail
+          if [ -f "$RUNNER_TEMP/zip-state/state.db" ] && [ ! -e "$BOT_DATA_DIR/state.db" ]; then
+            mkdir -p "$BOT_DATA_DIR"
+            rm -f "$BOT_DATA_DIR/telegram-api.enc"
+            cp "$RUNNER_TEMP"/zip-state/* "$BOT_DATA_DIR/"
+            echo "Loaded the database from the ZIP"
+          else
+            echo "Database from the ZIP not needed"
+          fi
+          rm -rf "$RUNNER_TEMP/zip-state"
 
       - name: Validate state or restore R2 backup
         id: validate_state_or_restore_r2_backup
