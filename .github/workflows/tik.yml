@@ -8,6 +8,7 @@
 # TIKCDN_TOKEN must be able to create public repositories and manage their Pages (tikcdn2, tikcdn3, ...)
 # INTYT_DNS_TOKEN: int.yt DNS panel API token, used to add the CNAME for each new TikCDN repository
 # IA_EMAIL and IA_PASSWORD: sign-in of the archive.org account that owns the TikCDN item, used for the Internet Archive link
+# The Telegram Bot API server comes from the aiogram/telegram-bot-api:latest image, or is built from source if that fails
 # force_reimport refreshes application code only, queue state is preserved
 
 name: TikTok Telegram Bot
@@ -429,8 +430,82 @@ jobs:
         id: check_r2_configuration
         run: python "$BOT_SOURCE_DIR/backup.py" check
 
+      - name: Get Telegram Bot API from the aiogram image
+        id: api_image
+        # Runs the image's own files without Docker. If anything here fails, the steps below build the server instead
+        run: |
+          cat > "$RUNNER_TEMP/get-telegram-bot-api.sh" <<'GETAPI'
+          set -euo pipefail
+          image=aiogram/telegram-bot-api:latest
+          target="$HOME/.telegram-bot-api"
+          work="$(mktemp -d)"
+          container=''
+          server=''
+          cleanup() {
+            if [ -n "$server" ]; then kill -KILL "$server" 2>/dev/null || true; fi
+            if [ -n "$container" ]; then docker rm -f "$container" >/dev/null 2>&1 || true; fi
+            rm -rf "$work"
+          }
+          trap cleanup EXIT
+
+          for delay in 5 15 0; do
+            if timeout 180 docker pull --quiet "$image"; then break; fi
+            if [ "$delay" = 0 ]; then echo "The image could not be downloaded"; exit 1; fi
+            sleep "$delay"
+          done
+          container="$(docker create "$image")"
+          rm -rf "$target"
+          mkdir -p "$target/lib"
+          docker cp "$container:/lib/." "$target/lib"
+          docker cp "$container:/usr/lib/." "$target/lib"
+          docker cp "$container:/usr/local/bin/telegram-bot-api" "$target/server"
+          chmod 755 "$target/server"
+          loader="$(find "$target/lib" -maxdepth 1 -name 'ld-musl-*.so.1' | head -n 1)"
+          [ -n "$loader" ]
+          chmod 755 "$loader"
+
+          # The image is Alpine Linux, so start the server with Alpine's own loader and libraries.
+          # The bot recognizes its server by this file's path, which exec -a keeps as the process name.
+          cat > "$target/telegram-bot-api" <<'LAUNCHER'
+          #!/bin/bash
+          here="$(dirname "$(readlink -f "$0")")"
+          exec -a "$here/telegram-bot-api" "$here"/lib/ld-musl-*.so.1 --library-path "$here/lib" "$here/server" "$@"
+          LAUNCHER
+          chmod 755 "$target/telegram-bot-api"
+          "$target/telegram-bot-api" --version
+
+          # Start it once without an account, to check that it answers, is recognized, and stops
+          mkdir "$work/db" "$work/temporary"
+          "$target/telegram-bot-api" --local --api-id=1 --api-hash=00000000000000000000000000000000 \
+            --http-ip-address=127.0.0.1 --http-port=18081 --dir="$work/db" --temp-dir="$work/temporary" --verbosity=0 &
+          server=$!
+          answered=''
+          for _ in $(seq 40); do
+            if curl --silent --output /dev/null --max-time 2 http://127.0.0.1:18081/; then answered=yes; break; fi
+            kill -0 "$server"
+            sleep 0.5
+          done
+          [ -n "$answered" ] || { echo "The server did not answer"; exit 1; }
+          name="$(tr '\0' '\n' < "/proc/$server/cmdline" | head -n 1)"
+          [ "$name" = "$(readlink -f "$target")/telegram-bot-api" ] || { echo "The server has an unexpected process name"; exit 1; }
+          kill -TERM "$server"
+          for _ in $(seq 40); do
+            if ! kill -0 "$server" 2>/dev/null; then server=''; break; fi
+            sleep 0.5
+          done
+          [ -z "$server" ] || { echo "The server did not stop"; exit 1; }
+          GETAPI
+          if bash "$RUNNER_TEMP/get-telegram-bot-api.sh"; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "Using the Telegram Bot API server from the aiogram image"
+          else
+            rm -rf "$HOME/.telegram-bot-api"
+            echo "::warning::The aiogram Bot API image did not work, building the official server instead"
+          fi
+
       - name: Resolve official Telegram Bot API source
         id: api_source
+        if: ${{ steps.api_image.outputs.ready != 'true' }}
         run: |
           set -euo pipefail
           BOT_API_SOURCE_SHA="$(git ls-remote https://github.com/tdlib/telegram-bot-api.git HEAD | cut -f1)"
@@ -445,6 +520,7 @@ jobs:
 
       - name: Restore compiled Telegram Bot API
         id: api_binary
+        if: ${{ steps.api_image.outputs.ready != 'true' }}
         uses: actions/cache/restore@main
         with:
           path: ~/.telegram-bot-api
@@ -452,7 +528,7 @@ jobs:
 
       - name: Build official Telegram Bot API if missing
         id: api_build
-        if: ${{ steps.api_binary.outputs.cache-hit != 'true' }}
+        if: ${{ steps.api_image.outputs.ready != 'true' && steps.api_binary.outputs.cache-hit != 'true' }}
         env:
           BOT_API_SOURCE_SHA: ${{ steps.api_source.outputs.sha }}
         run: |
@@ -470,13 +546,13 @@ jobs:
           mkdir -p "$HOME/.telegram-bot-api"
           install -m 755 "$RUNNER_TEMP/telegram-bot-api-install/bin/telegram-bot-api" "$HOME/.telegram-bot-api/telegram-bot-api"
 
-      - name: Check compiled Telegram Bot API
+      - name: Check Telegram Bot API
         id: api_binary_check
         run: '"$HOME/.telegram-bot-api/telegram-bot-api" --version'
 
       - name: Save compiled Telegram Bot API
         id: api_binary_save
-        if: ${{ steps.api_binary.outputs.cache-hit != 'true' }}
+        if: ${{ steps.api_image.outputs.ready != 'true' && steps.api_binary.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@main
         with:
           path: ~/.telegram-bot-api
