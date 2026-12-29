@@ -1,5 +1,8 @@
 # Repository requirements: only this file at .github/workflows/tik.yml
 # APP_ZIP_URL: secret containing a direct HTTPS download link to TikTok-Telegram-Bot.zip
+# If that link is missing or fails, the ZIP is read as base64 text instead, from either:
+#   the TELE_ZIP_BASE64 secret, continued in TELE_ZIP_BASE64_2 to TELE_ZIP_BASE64_8 (GitHub allows 48 KB per secret)
+#   or a file named bot-zip-base64.txt in the root of this repository
 # The original bot ZIP already contains every helper this workflow needs
 # All other bot and R2 secrets keep their existing names
 # TIKCDN_TOKEN must be able to create public repositories and manage their Pages (tikcdn2, tikcdn3, ...)
@@ -136,15 +139,28 @@ jobs:
         id: import_application_from_zip_or_reuse_cache
         env:
           APP_ZIP_URL: ${{ secrets.TELE_ZIP }}
+          APP_ZIP_BASE64_1: ${{ secrets.TELE_ZIP_BASE64 }}
+          APP_ZIP_BASE64_2: ${{ secrets.TELE_ZIP_BASE64_2 }}
+          APP_ZIP_BASE64_3: ${{ secrets.TELE_ZIP_BASE64_3 }}
+          APP_ZIP_BASE64_4: ${{ secrets.TELE_ZIP_BASE64_4 }}
+          APP_ZIP_BASE64_5: ${{ secrets.TELE_ZIP_BASE64_5 }}
+          APP_ZIP_BASE64_6: ${{ secrets.TELE_ZIP_BASE64_6 }}
+          APP_ZIP_BASE64_7: ${{ secrets.TELE_ZIP_BASE64_7 }}
+          APP_ZIP_BASE64_8: ${{ secrets.TELE_ZIP_BASE64_8 }}
           FORCE_REIMPORT: ${{ inputs.force_reimport }}
         run: |
           python - <<'PY'
           """Optional ZIP source import, state always lives outside the imported code"""
+          import base64
+          import http.client
           import os
           from pathlib import Path, PurePosixPath
+          import re
           import shutil
           import sys
           import tempfile
+          import time
+          import urllib.error
           import urllib.request
           import zipfile
 
@@ -193,39 +209,125 @@ jobs:
                               shutil.copyfileobj(inp,out)
 
 
-          def main():
-              root = Path.cwd()
-              app = root/'app'
+          REQUIRED = ('bot.py','worker.py','state.py','common.py','backup.py',
+                      'workflow_tools.py','requirements.txt','i18n.py','sound_browser.py','video_compression.py','broadcasts.py','dependency_updates.py','metadata_files.py','metadata_formats.py',
+                      'telegram_logs.py','crash_reports.py','telegram_api.py','local_api.py','download_mirrors.py','int_dns.py')
+
+
+          class SourceError(Exception):
+              """A problem with one ZIP source, its message is safe to print"""
+
+
+          def complete(app):
+              return all((app/name).is_file() and not (app/name).is_symlink() for name in REQUIRED)
+
+
+          def legacy(app):
+              return (app/'compression.py').exists() or (app/'compression.py').is_symlink()
+
+
+          def from_link(archive):
               url = os.getenv('APP_ZIP_URL','').strip()
-              refresh = os.getenv('FORCE_REIMPORT','false') == 'true'
-              required = ('bot.py','worker.py','state.py','common.py','backup.py',
-                          'workflow_tools.py','requirements.txt','i18n.py','sound_browser.py','video_compression.py','broadcasts.py','dependency_updates.py','metadata_files.py','metadata_formats.py',
-                          'telegram_logs.py','crash_reports.py','telegram_api.py','local_api.py','download_mirrors.py','int_dns.py')
-              cache_complete = all((app/name).is_file() and not (app/name).is_symlink()
-                                   for name in required)
-              legacy = (app/'compression.py').exists() or (app/'compression.py').is_symlink()
-              if refresh or not cache_complete or legacy:
-                  if not url:
-                      raise SystemExit('Set APP_ZIP_URL to the direct HTTPS download URL of your bot ZIP')
-                  if not url.startswith('https://'):
-                      raise SystemExit('APP_ZIP_URL must use HTTPS')
-                  with tempfile.TemporaryDirectory() as td:
-                      archive = Path(td)/'app.zip'
-                      with urllib.request.urlopen(url,timeout=60) as response,archive.open('wb') as out:
+              if not url:
+                  return False
+              if not url.startswith('https://'):
+                  raise SourceError('the link must use HTTPS')
+              if '?' not in url:
+                  # A changing address makes Cloudflare fetch the current ZIP instead of an old cached copy
+                  url += f'?t={int(time.time())}'
+              # Cloudflare refuses Python's default client name with HTTP 403
+              request = urllib.request.Request(url,headers={'User-Agent':'TikTok-Telegram-Bot'})
+              for delay in (5,15,None):
+                  try:
+                      with urllib.request.urlopen(request,timeout=60) as response,archive.open('wb') as out:
                           if not response.geturl().startswith('https://'):
-                              raise ValueError('ZIP redirect must use HTTPS')
+                              raise SourceError('the link redirects to a page without HTTPS')
                           count = 0
                           while chunk := response.read(1024*1024):
                               count += len(chunk)
                               if count > 400_000_000:
-                                  raise ValueError('Bot ZIP is too large')
+                                  raise SourceError('the file is too large')
                               out.write(chunk)
-                      extract_project(archive,app)
-                      keep_state(archive)
-              if (app/'compression.py').exists() or (app/'compression.py').is_symlink():
-                  raise SystemExit('Replace the hosted bot ZIP with the updated version containing video_compression.py')
-              if any(not (app/name).is_file() or (app/name).is_symlink() for name in required):
-                  raise SystemExit('Bot ZIP is missing required application files or workflow_tools.py')
+                      return True
+                  except urllib.error.HTTPError as exc:
+                      if delay is None or exc.code < 500 and exc.code not in (408,429):
+                          raise SourceError(f'the link answered HTTP {exc.code}') from None
+                  except (OSError,http.client.HTTPException) as exc:
+                      if delay is None:
+                          raise SourceError(f'the link could not be reached, {type(exc).__name__}') from None
+                  time.sleep(delay)
+
+
+          def decode(text,archive):
+              # Also accept the header lines that Windows certutil adds
+              text = re.sub(r'(?m)^-----.*$','',text.removeprefix('\ufeff'))
+              try:
+                  archive.write_bytes(base64.b64decode(''.join(text.split()),validate=True))
+              except ValueError:
+                  raise SourceError('the text is not complete base64') from None
+              return True
+
+
+          def from_secrets(archive):
+              parts = [os.getenv(f'APP_ZIP_BASE64_{n}','').strip() for n in range(1,9)]
+              while parts and not parts[-1]:
+                  parts.pop()
+              if not parts:
+                  return False
+              if '' in parts:
+                  number = parts.index('')+1
+                  raise SourceError('the secret TELE_ZIP_BASE64'+(f'_{number}' if number>1 else '')+' is missing')
+              return decode('\n'.join(parts),archive)
+
+
+          def from_file(archive):
+              file = Path('bot-zip-base64.txt')
+              if not file.is_file() or file.is_symlink():
+                  return False
+              return decode(file.read_text(encoding='utf-8',errors='replace'),archive)
+
+
+          def import_source(app):
+              """Use the first source that has a working bot ZIP"""
+              failed = False
+              for name,fetch in (('download link',from_link),('base64 secrets',from_secrets),('base64 file',from_file)):
+                  with tempfile.TemporaryDirectory() as td:
+                      archive,fresh = Path(td)/'app.zip',Path(td)/'app'
+                      try:
+                          if not fetch(archive):
+                              continue
+                          extract_project(archive,fresh)
+                          if legacy(fresh):
+                              raise SourceError('the ZIP is an old version without video_compression.py')
+                          if not complete(fresh):
+                              raise SourceError('the ZIP is missing required application files')
+                          if app.exists():
+                              shutil.rmtree(app)
+                          shutil.copytree(fresh,app)
+                          keep_state(archive)
+                      except SourceError as exc:
+                          reason = str(exc)
+                      except zipfile.BadZipFile:
+                          reason = 'the file is not a valid ZIP'
+                      except ValueError as exc:
+                          reason = str(exc)
+                      except Exception as exc:
+                          reason = type(exc).__name__
+                      else:
+                          print(f'Imported the bot from the {name}')
+                          return
+                      failed = True
+                      shutil.rmtree(Path(os.environ['RUNNER_TEMP'])/'zip-state',ignore_errors=True)
+                      print(f'::warning::Could not import the bot from the {name}: {reason}')
+              raise SystemExit('No bot ZIP source worked, see the warnings above' if failed else
+                               'Set TELE_ZIP to a direct HTTPS link to your bot ZIP, or add the ZIP as base64')
+
+
+          def main():
+              root = Path.cwd()
+              app = root/'app'
+              if os.getenv('FORCE_REIMPORT','false') == 'true' or not complete(app) or legacy(app):
+                  import_source(app)
               # Preserve the actual running workflow in future R2 backups
               workflow_ref = os.getenv('GITHUB_WORKFLOW_REF','')
               if workflow_ref:
