@@ -212,7 +212,7 @@ jobs:
 
           REQUIRED = ('bot.py','worker.py','state.py','common.py','backup.py',
                       'workflow_tools.py','requirements.txt','i18n.py','sound_browser.py','video_compression.py','broadcasts.py','dependency_updates.py','metadata_files.py','metadata_formats.py',
-                      'telegram_logs.py','crash_reports.py','telegram_api.py','local_api.py','download_mirrors.py','int_dns.py')
+                      'telegram_logs.py','crash_reports.py','telegram_api.py','local_api.py','download_mirrors.py','int_dns.py','state_cache.py')
 
 
           class SourceError(Exception):
@@ -563,11 +563,19 @@ jobs:
         uses: actions/cache/restore@main
         with:
           path: |
-            state/state.db
+            state/state.db.enc
             state/telegram-api.enc
-          key: tiktok-state-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: tiktok-sealed-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            tiktok-state-${{ runner.os }}-${{ github.ref_name }}-
+            tiktok-sealed-${{ runner.os }}-${{ github.ref_name }}-
+
+      - name: Open the encrypted database from the cache
+        id: open_encrypted_database
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: python "$BOT_SOURCE_DIR/state_cache.py" unseal
 
       - name: Use the database from the ZIP if there is no saved state
         id: seed_state_from_zip
@@ -666,15 +674,24 @@ jobs:
         if: ${{ success() && steps.session.outputs.ok == 'true' }}
         run: python "$BOT_SOURCE_DIR/backup.py" backup
 
+      - name: Encrypt the database for the cache
+        id: encrypt_database_for_cache
+        if: ${{ success() && steps.session.outputs.ok == 'true' }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: python "$BOT_SOURCE_DIR/state_cache.py" seal
+
       - name: Save queue cache
         id: save_queue_cache
         if: ${{ success() && steps.session.outputs.ok == 'true' }}
         uses: actions/cache/save@main
         with:
           path: |
-            state/state.db
+            state/state.db.enc
             state/telegram-api.enc
-          key: tiktok-state-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: tiktok-sealed-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Save imported application
         id: save_imported_application
